@@ -705,7 +705,32 @@ def build_short_term_feature_registry(
     core_pruned_with_fund = core_pruned_full + [c for c in PIT_FUNDAMENTAL_FEATURES if c not in redundant_drop_set]
     post2017_pruned = core_pruned_with_fund + OPEN_REGIME_2017PLUS_FEATURES
 
+    # Classify every column cleanly into the 9 semantic feature/metadata families + target/split groups
+    def _feature_family(col_name: str, role_str: str) -> str:
+        if role_str == "TARGET_OR_LABEL_DO_NOT_USE_AS_FEATURE":
+            return "target_or_label"
+        if col_name in {"FinalSplitRole", "EraSplitGroup", "CV_Fold_1", "CV_Fold_2", "CV_Fold_3", "CV_Fold_4"}:
+            return "split_assignment"
+        if col_name in {"Daily_Return_SplitAdj", "Daily_Return_CapAdj", "Overnight_Gap_Ret", "Intraday_Ret", "MFI_14", "CMF_20", "Volume_Ratio_20", "Log_ShareVolume", "ShareVolume", "Volume_SMA_20", "OBV", "AD_Line", "Chaikin_Osc_3_10", "RawOpen", "RawHigh", "RawLow", "RawClose", "Close", "CapitalAdjClose", "TotalReturnPrice", "VWAP_20", "Price_to_VWAP20_Pct"}:
+            return "price_volume"
+        if col_name in {"RS_ASPI_ROC_20", "Beta_ASPI_60", "Turnover_to_MktCap_Ratio"}:
+            return "market_relative"
+        if col_name in {"ASPI_MOM_20", "Sector_Breadth_MOM_20", "ASPI_Close", "ASTRI_Close", "IsOpenSessionRegime", "IsLowPrice_Sub1LKR", "IsPennyStockTickNoiseRisk"}:
+            return "macro_market_context"
+        if col_name in {"Amihud_Illiquidity_20", "Amihud_Log1p", "Rolling_ActiveDays_20", "Rolling_ActiveDays_60", "Rolling_TradingFreqPct_60", "ConsecutiveNonActiveDays", "Turnover", "Rolling_MeanTurnover_20_LKR", "Rolling_MedianTurnover_60_LKR", "Log_Turnover_LKR", "Log_Rolling_MeanTurnover_20", "Log_Rolling_MedianTurnover_60", "LiquidityStatus"}:
+            return "liquidity"
+        if col_name in {"sec_pe_ratio", "sec_earnings_yield_pct", "sec_pb_ratio", "company_pb_ratio", "sec_dividend_yield_pct", "sec_ttm_cash_dps_lkr", "sec_market_cap_lkr", "company_market_cap_lkr", "Log_MarketCap_LKR"}:
+            return "valuation"
+        if col_name in {"rev_growth_qtr_yoy_pct", "net_income_growth_qtr_yoy_pct", "earnings_recovery_flag", "earnings_turnaround_status", "roe_pct", "net_profit_margin_pct", "ttm_revenue", "ttm_net_income", "FundamentalAgeDays_Clean", "HasRestatementAtDecision", "sec_shares_outstanding_pit"}:
+            return "fundamental"
+        if col_name in EXCLUDED_CONSTANT_OR_ELIGIBILITY_FLAGS or col_name in {"beta60_observation_count", "beta60_nonzero_return_obs", "IsBetaReliable", "IsFundamentalPITValid", "IsFundamentalDataAvailable", "IsFundamentalStale_120d", "IsFundamentalStale_180d", "IsFundamentalStale_270d", "IsFundamentalStale_365d", "IsFundamentalStale", "IsFundamentalExpired", "is_ttm_complete", "IsDividendResolutionClean", "IsCleanCorePool", "beta_reliability_flag", "beta_validity_status", "MappingConfidence", "DataQualityFlag"}:
+            return "quality_availability_flag"
+        if col_name in IDENTIFIER_AND_METADATA_COLS or col_name in {"IsListed", "IsFinancialInstitution"} or col_name.startswith("_"):
+            return "security_metadata"
+        return "technical_indicator"
+
     registry_entries: dict[str, Any] = {}
+    family_counts: dict[str, int] = {}
     for col in sorted(set(phase3d_cols) | set(model_df.columns)):
         if col in CORE_FULL_SAMPLE_TECH_FEATURES:
             role = "MODEL_FEATURE_CORE_FULL_SAMPLE"
@@ -738,8 +763,11 @@ def build_short_term_feature_registry(
             role = "OTHER_AUXILIARY_EXCLUDED"
             origin = "auxiliary"
 
+        fam = _feature_family(col, role)
+        family_counts[fam] = family_counts.get(fam, 0) + 1
         rec: dict[str, Any] = {
             "role": role,
+            "feature_family": fam,
             "origin": origin,
             "is_model_candidate": col in all_candidate_features,
             "in_pruned_low_collinearity_set": (col in core_pruned_full) or (col in core_pruned_with_fund),
@@ -785,6 +813,29 @@ def build_short_term_feature_registry(
             "post_2017_with_open_regime": post2017_pruned,
             "open_regime_only_features": OPEN_REGIME_2017PLUS_FEATURES,
         },
+        "horizon_feature_configurations": {
+            "5d": {
+                "recommended_feature_set": "post_2017_with_open_regime (for 2017+ GBDT) or pruned_core_tech_low_collinearity (full sample)",
+                "feature_count": len(core_pruned_full),
+                "emphasis": "Short-term microstructure mean reversion (Overnight_Gap_Ret, Intraday_Ret post-2017, RSI_14, Stoch_K_14, BB_PctB_20_2, Volume_Ratio_20, Amihud_Illiquidity_20).",
+            },
+            "10d": {
+                "recommended_feature_set": "pruned_core_tech_low_collinearity + liquidity/valuation conditioning",
+                "feature_count": len(core_pruned_full),
+                "emphasis": "Short swing momentum/volatility breakout (ROC_10, Price_to_SMA20_Pct, NATR_14, PSAR_Distance_Pct, RS_ASPI_ROC_20).",
+            },
+            "20d": {
+                "recommended_feature_set": "core_plus_pit_fundamentals_pruned (primary short-term model set)",
+                "feature_count": len(core_pruned_with_fund),
+                "emphasis": "Trend + market-relative alpha + PIT fundamental earnings/valuation anchors across 1-month holding horizon.",
+            },
+            "60d": {
+                "recommended_feature_set": "core_plus_pit_fundamentals_pruned (prefer >= 120d history depth)",
+                "feature_count": len(core_pruned_with_fund),
+                "emphasis": "Quarterly earnings revision & slower trend/breadth signals (ROC_20, MA_Cross_Spread_20_50, rev_growth_qtr_yoy_pct, roe_pct, sec_earnings_yield_pct, FundamentalAgeDays_Clean).",
+            },
+        },
+        "column_family_counts": family_counts,
         "preprocessing_contract": {
             "imputation_policy": (
                 "NEVER fit median/mean/quantile scalers on full dataset. Fit imputer + RobustScaler/winsorizer strictly "
@@ -910,9 +961,52 @@ def evaluate_sensitivity_and_target_quality(
     core_tr = tr20_ret[tr_ok_all & (~penny_mask)]
 
     # Daily cross-section percentiles across eligible sample
-    daily_cs_all = pd.Series(np.ones(len(model_df), dtype=np.int32)).groupby(dates_elig).sum()
-    daily_cs_tr20 = pd.Series(tr20_ok.astype(np.int32)).groupby(dates_elig).sum()
+    daily_cs_all = pd.Series(np.ones(len(model_df), dtype=np.int32), index=model_df.index).groupby(dates_elig).sum()
+    daily_cs_tr20 = pd.Series(tr20_ok.astype(np.int32), index=model_df.index).groupby(dates_elig).sum()
     daily_cs_tr20_pos = daily_cs_tr20[daily_cs_tr20 > 0]
+
+    # Security historical lookback & listing depth sensitivity on the 361,589 ST eligible pool
+    # Sort copy by (SecurityID, Date) safely without mutating model_df row ordering
+    ord_sec = st_df.loc[elig_mask, ["SecurityID", "Date", "Rolling_MeanTurnover_20_LKR"]].assign(
+        Date=lambda d: pd.to_datetime(d["Date"]).dt.normalize()
+    )
+    all_sec_cum = (
+        st_df[["SecurityID", "Date"]]
+        .assign(Date=lambda d: pd.to_datetime(d["Date"]).dt.normalize())
+        .sort_values(["SecurityID", "Date"])
+    )
+    all_sec_cum["_sec_cum_obs"] = all_sec_cum.groupby("SecurityID").cumcount() + 1
+    mod_with_hist = model_df[["Date", "SecurityID", "IsListed", "IsTargetEligible_TR_20d", "Target_Excess_TotalReturn_20d"]].merge(
+        all_sec_cum[["Date", "SecurityID", "_sec_cum_obs"]].drop_duplicates(["SecurityID", "Date"]),
+        on=["SecurityID", "Date"],
+        how="left",
+    )
+    lookback_sensitivity: list[dict[str, Any]] = []
+    for min_hist_obs in (60, 120, 252):
+        mh = mod_with_hist["_sec_cum_obs"].fillna(0).to_numpy() >= min_hist_obs
+        r_h = mod_with_hist.loc[mh & mod_with_hist["IsTargetEligible_TR_20d"], "Target_Excess_TotalReturn_20d"]
+        lookback_sensitivity.append(
+            {
+                "scenario": f"HistoryLength >= {min_hist_obs} sessions",
+                "row_count": int(mh.sum()),
+                "retained_pct_of_eligible": round(100.0 * float(mh.mean()), 2),
+                "unique_securities": int(mod_with_hist.loc[mh, "SecurityID"].nunique()),
+                "delisted_rows": int((mh & (~mod_with_hist["IsListed"].to_numpy())).sum()),
+                "tr20_std": round(float(r_h.std()), 6) if len(r_h) else None,
+            }
+        )
+    mt20_arr = np.expm1(pd.to_numeric(model_df["Log_Rolling_MeanTurnover_20"], errors="coerce").to_numpy(dtype=np.float64))
+    m_20d_turn = mt20_arr >= 500_000.0
+    lookback_sensitivity.append(
+        {
+            "scenario": "LiquidityWindow_Mean20d >= 500k (vs Med60d)",
+            "row_count": int(m_20d_turn.sum()),
+            "retained_pct_of_eligible": round(100.0 * float(m_20d_turn.mean()), 2),
+            "unique_securities": int(model_df.loc[m_20d_turn, "SecurityID"].nunique()),
+            "delisted_rows": int((m_20d_turn & (~listed_elig)).sum()),
+            "tr20_std": round(float(pd.Series(tr20_ret[m_20d_turn & tr20_ok]).std()), 6),
+        }
+    )
 
     # Yearly breakdown
     yearly_stats: list[dict[str, Any]] = []
@@ -1014,6 +1108,7 @@ def evaluate_sensitivity_and_target_quality(
             "extreme_gt_100pct_in_core": int((core_tr > 1.0).sum()) if len(core_tr) else 0,
         },
         "threshold_sensitivity_matrix": sensitivity_results,
+        "lookback_and_history_sensitivity": lookback_sensitivity,
         "yearly_eligible_profile": yearly_stats,
     }
     return target_definitions, target_quality_report
@@ -1424,6 +1519,19 @@ def run_phase4a_pipeline(
         if not rel.endswith("short_term_dataset_manifest.json")
     }
 
+    target_cols_list = sorted([c for c in model_df.columns if c.startswith("Target_")])
+    aux_label_cols_list = sorted([c for c in model_df.columns if c.startswith("Label_Fwd_")])
+    split_cols_list = ["FinalSplitRole", "EraSplitGroup", "CV_Fold_1", "CV_Fold_2", "CV_Fold_3", "CV_Fold_4"]
+    audit_elig_cols_list = sorted([
+        c for c in model_df.columns
+        if c.startswith("IsTargetEligible") or c.startswith("TargetExclusionReason") or c.startswith("CrossSectionN")
+        or c.startswith("TargetDate_") or c in {"IsCleanCorePool", "IsPennyStockTickNoiseRisk", "IsDividendResolutionClean", "IsListed", "IsOpenFeatureAvailable", "IsShortTermEligible"}
+    ])
+    ident_meta_cols_list = [
+        c for c in model_df.columns
+        if c not in set(all_cand_features) | set(target_cols_list) | set(aux_label_cols_list) | set(split_cols_list) | set(audit_elig_cols_list)
+    ]
+
     manifest: dict[str, Any] = {
         "phase": "4A",
         "title": "Short-Term Modeling Dataset Preparation & Target Engineering",
@@ -1431,6 +1539,17 @@ def run_phase4a_pipeline(
         "input_signature_sha256": in_sig,
         "upstream_immutability_verified": immutable_ok,
         "upstream_files_locked_count": len(baseline_checksums),
+        "column_groups": {
+            "feature_columns_all_candidates": all_cand_features,
+            "feature_columns_pruned_core_technical": pruned_core_features,
+            "feature_columns_pruned_core_plus_fundamentals": feature_registry["recommended_feature_sets"]["core_plus_pit_fundamentals_pruned"],
+            "feature_columns_post2017_with_open": post2017_features,
+            "target_columns": target_cols_list,
+            "auxiliary_risk_label_columns": aux_label_cols_list,
+            "eligibility_and_audit_columns": audit_elig_cols_list,
+            "identifier_and_metadata_columns": ident_meta_cols_list,
+            "split_columns": split_cols_list,
+        },
         "dataset_summary": {
             "full_universe_audit_rows": int(len(sample_elig_df)),
             "modeling_eligible_rows": int(len(model_df)),

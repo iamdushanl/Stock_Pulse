@@ -293,3 +293,117 @@ def test_17_astri_corrupted_dates_quarantined(phase4a_artifacts):
     for h in (5, 10, 20, 60):
         tr_ex = model.loc[model[f"IsTargetEligible_TR_{h}d"], f"Target_Excess_TotalReturn_{h}d"]
         assert float(tr_ex.min()) > -1.5, f"Unquarantined ASTRI spike caused extreme negative excess return at {h}d: {tr_ex.min()}"
+
+
+def test_18_real_data_return_and_benchmark_arithmetic(phase4a_artifacts):
+    model = phase4a_artifacts["model_df"]
+    jkh = model[(model["SecurityID"] == "JKH-N-0000") & (model["Date"] >= pd.Timestamp("2024-02-01")) & model["IsTargetEligible_TR_20d"]].copy()
+    by_dt = model[model["SecurityID"] == "JKH-N-0000"].set_index("Date")
+    checked = 0
+    for _, row in jkh.head(50).iterrows():
+        tdt = pd.Timestamp(row["TargetDate_20d"])
+        if tdt in by_dt.index:
+            exit_row = by_dt.loc[tdt]
+            exp_cap = (float(exit_row["CapitalAdjClose"]) / float(row["CapitalAdjClose"])) - 1.0
+            exp_aspi = (float(exit_row["ASPI_Close"]) / float(row["ASPI_Close"])) - 1.0
+            exp_tr = (float(exit_row["TotalReturnPrice"]) / float(row["TotalReturnPrice"])) - 1.0
+            exp_astri = (float(exit_row["ASTRI_Close"]) / float(row["ASTRI_Close"])) - 1.0
+            assert np.isclose(float(row["Target_Sec_CapitalReturn_20d"]), exp_cap, atol=1e-12)
+            assert np.isclose(float(row["Target_ASPI_PriceReturn_20d"]), exp_aspi, atol=1e-12)
+            assert np.isclose(float(row["Target_Excess_CapitalReturn_20d"]), exp_cap - exp_aspi, atol=1e-12)
+            assert np.isclose(float(row["Target_Sec_TotalReturn_20d"]), exp_tr, atol=1e-12)
+            assert np.isclose(float(row["Target_ASTRI_Return_20d"]), exp_astri, atol=1e-12)
+            assert np.isclose(float(row["Target_Excess_TotalReturn_20d"]), exp_tr - exp_astri, atol=1e-12)
+            checked += 1
+    assert checked >= 20
+
+
+def test_19_cross_security_isolation_and_no_random_or_issuer_split_leakage(phase4a_artifacts):
+    # A. Cross-security isolation check: perturb Security AAA and confirm Security BBB targets & features are invariant
+    dates = pd.bdate_range("2024-06-03", periods=14, freq="B")
+    cal_df = pd.DataFrame({
+        "Dt": dates,
+        "SessionIndex": np.arange(len(dates), dtype=np.int32),
+        "InPhase1Calendar": True,
+        "ASPI_Close": 11000.0 + np.arange(len(dates)) * 15.0,
+        "ASTRI": 18000.0 + np.arange(len(dates)) * 25.0,
+    })
+    rows = []
+    tr_rows = []
+    pf_rows = []
+    for sec, base_px in [("AAA-N-0000", 50.0), ("BBB-N-0000", 120.0)]:
+        for i, d in enumerate(dates):
+            rows.append({
+                "Date": d, "SecurityID": sec, "RawClose": base_px + i, "CapitalAdjClose": base_px + i,
+                "Daily_Return_CapAdj": 1.0, "IsPriceDataValid": True, "IsCorporateActionValidated": True,
+                "IsLifecycleValidated": True, "IsShortTermEligible": True,
+            })
+            tr_rows.append({"SecurityID": sec, "Date": d, "TotalReturnPrice": base_px * 1.2 + i})
+            pf_rows.append({"SecurityID": sec, "Date": d, "IsDividendResolutionClean": True})
+    st_syn = pd.DataFrame(rows)
+    tr_syn = pd.DataFrame(tr_rows)
+    pf_syn = pd.DataFrame(pf_rows)
+    empty_car = pd.DataFrame(columns=["SecurityID", "ExDate", "CandidatePriorXRDate", "RemediationDisposition"])
+    empty_pai = pd.DataFrame(columns=["SecurityID", "Date", "AnomalyClassification"])
+    map_syn = pd.DataFrame({"SecurityID": ["AAA-N-0000", "BBB-N-0000"], "MappingValidTo": [dates[-1], dates[-1]]})
+
+    base_out, _ = compute_forward_targets_and_labels(st_syn, tr_syn, pf_syn, empty_car, empty_pai, map_syn, cal_df, horizons=(5,), min_cross_section_size=1)
+    st_pert = st_syn.copy()
+    tr_pert = tr_syn.copy()
+    st_pert.loc[st_pert["SecurityID"] == "AAA-N-0000", "CapitalAdjClose"] *= 9.0
+    tr_pert.loc[tr_pert["SecurityID"] == "AAA-N-0000", "TotalReturnPrice"] *= 9.0
+    pert_out, _ = compute_forward_targets_and_labels(st_pert, tr_pert, pf_syn, empty_car, empty_pai, map_syn, cal_df, horizons=(5,), min_cross_section_size=1)
+
+    bbb_mask = (st_syn["SecurityID"] == "BBB-N-0000").to_numpy()
+    pd.testing.assert_series_equal(base_out.loc[bbb_mask, "Target_Excess_TotalReturn_5d"], pert_out.loc[bbb_mask, "Target_Excess_TotalReturn_5d"])
+    pd.testing.assert_series_equal(base_out.loc[bbb_mask, "Target_Excess_CapitalReturn_5d"], pert_out.loc[bbb_mask, "Target_Excess_CapitalReturn_5d"])
+
+    # B. Chronological non-shuffled split + same-issuer multi-share-class boundary isolation check
+    splits = phase4a_artifacts["splits_df"]
+    for col in ("CV_Fold_1", "CV_Fold_2", "CV_Fold_3", "CV_Fold_4"):
+        tr_dt = splits.loc[splits[col] == "TRAIN", "Date"]
+        va_dt = splits.loc[splits[col] == "VAL", "Date"]
+        assert tr_dt.max() < va_dt.min(), f"Non-chronological overlap in {col}"
+        # Zero (IssuerID, Date) spanning multiple share classes across distinct split labels
+        assert int(splits.groupby(["IssuerID", "Date"])[col].nunique().max()) == 1
+    assert int(splits.groupby(["IssuerID", "Date"])["FinalSplitRole"].nunique().max()) == 1
+
+
+def test_20_no_infinite_values_across_all_outputs(phase4a_artifacts):
+    for key in ("model_df", "elig_df", "splits_df", "audit_df"):
+        df = phase4a_artifacts[key]
+        num_cols = df.select_dtypes(include=[np.number]).columns
+        for c in num_cols:
+            arr = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=np.float64)
+            assert not np.isinf(arr).any(), f"Infinite value detected in {key}.{c}"
+
+
+def test_21_deterministic_reproducible_outputs_and_schema_separation(phase4a_artifacts):
+    manifest = phase4a_artifacts["manifest"]
+    reg = phase4a_artifacts["registry"]
+    tq = phase4a_artifacts["tq_report"]
+    # Explicit manifest feature vs target separation
+    cg = manifest["column_groups"]
+    feat_set = set(cg["feature_columns_all_candidates"])
+    tgt_set = set(cg["target_columns"]) | set(cg["auxiliary_risk_label_columns"]) | set(cg["split_columns"])
+    assert len(feat_set & tgt_set) == 0, f"Overlap between features and targets/splits: {feat_set & tgt_set}"
+    assert set(reg["horizon_feature_configurations"].keys()) == {"5d", "10d", "20d", "60d"}
+    assert len(reg["column_family_counts"]) >= 9
+    assert len(tq["lookback_and_history_sensitivity"]) >= 4
+
+    # Deterministic re-execution on real modeling subset
+    model = phase4a_artifacts["model_df"].head(1000).copy()
+    rng = np.random.default_rng(7)
+    c_arr = pd.to_numeric(model["Close"], errors="coerce").to_numpy()
+    for col_m in ("SMA_20", "SMA_50", "EMA_12", "EMA_26", "WMA_20", "VWAP_20", "Supertrend_10_3", "BB_Upper_20_2", "BB_Lower_20_2"):
+        model[col_m] = c_arr * (1.0 + rng.normal(0.0, 0.01, len(model)))
+    for col_d in ("MACD_Line", "MACD_Signal", "MACD_Hist", "MOM_10", "ATR_14"):
+        model[col_d] = c_arr * 0.01
+    model["ShareVolume"] = 10000.0
+    model["Turnover"] = 500000.0
+    model["Rolling_MeanTurnover_20_LKR"] = 600000.0
+    model["Rolling_MedianTurnover_60_LKR"] = 550000.0
+    model["sec_market_cap_lkr"] = 1e9
+    d1 = build_derived_scale_free_features(model)
+    d2 = build_derived_scale_free_features(model)
+    pd.testing.assert_frame_equal(d1, d2)
